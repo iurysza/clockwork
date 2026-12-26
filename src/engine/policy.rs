@@ -3,7 +3,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::model::invocation::{Invocation, RunAttempt};
 use crate::model::job::{Job, JobStatus, ScheduledClaim};
 use crate::model::run_record::{LastRun, RunRecord, RunStatus};
-use crate::schedule::occurrence::{OccurrenceError, due_after, latest_due};
+use crate::schedule::occurrence::{OccurrenceError, due_after, latest_due, next_after};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionAvailability {
@@ -161,6 +161,44 @@ pub fn plan_dispatch(
         changed,
         effects,
     })
+}
+
+/// Return the next instant at which a dispatch pass can move this job forward.
+/// A past instant means the job is still due.
+pub fn next_job_wake(
+    job: &Job,
+    now: DateTime<Utc>,
+    claimed_execution: ClaimedExecution,
+    grace: Duration,
+) -> Result<Option<DateTime<Utc>>, OccurrenceError> {
+    let active = job.status == JobStatus::Active;
+
+    if let Some(claim) = &job.in_flight {
+        let recover_at = claim.claimed_at + grace;
+        if now >= recover_at && claimed_execution == ClaimedExecution::NotRunning {
+            return Ok(Some(recover_at));
+        }
+        let overlap = if active {
+            let anchor = job
+                .last_scheduled_at
+                .unwrap_or(job.created_at)
+                .max(claim.scheduled_for);
+            next_after(&job.schedule, anchor)?
+        } else {
+            None
+        };
+        // Until the grace period ends, the executor may still be starting.
+        let recovery = (now < recover_at).then_some(recover_at);
+        return Ok(overlap.into_iter().chain(recovery).min());
+    }
+
+    if !active || (job.is_one_shot() && job.last_scheduled_at.is_some()) {
+        return Ok(None);
+    }
+    next_after(
+        &job.schedule,
+        job.last_scheduled_at.unwrap_or(job.created_at),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -643,5 +681,64 @@ mod tests {
 
         assert_eq!(plan.record.status, RunStatus::Failed);
         assert!(plan.failure.is_some());
+    }
+
+    fn claimed(mut job: Job, scheduled_for: i64) -> Job {
+        job.in_flight = Some(ScheduledClaim {
+            run_id: "run".to_string(),
+            scheduled_for: at(scheduled_for),
+            claimed_at: at(scheduled_for),
+            trigger: crate::model::run_record::Trigger::Scheduled,
+        });
+        job
+    }
+
+    fn wake(job: &Job, now: i64, execution: ClaimedExecution) -> Option<DateTime<Utc>> {
+        next_job_wake(job, at(now), execution, Duration::seconds(10)).unwrap()
+    }
+
+    #[test]
+    fn idle_jobs_wake_at_their_next_occurrence() {
+        let every_minute = job(JobSchedule::RecurringInterval { every_seconds: 60 });
+        assert_eq!(
+            wake(&every_minute, 5, ClaimedExecution::NotRunning),
+            Some(at(60))
+        );
+        // Still due: the past occurrence is reported, not the one after it.
+        assert_eq!(
+            wake(&every_minute, 70, ClaimedExecution::NotRunning),
+            Some(at(60))
+        );
+    }
+
+    #[test]
+    fn inactive_and_already_scheduled_one_shot_jobs_never_wake() {
+        let mut paused = job(JobSchedule::RecurringInterval { every_seconds: 60 });
+        paused.status = JobStatus::Paused;
+        assert_eq!(wake(&paused, 5, ClaimedExecution::NotRunning), None);
+
+        let mut fired = job(JobSchedule::OneShot { fire_at: at(60) });
+        fired.last_scheduled_at = Some(at(60));
+        assert_eq!(wake(&fired, 70, ClaimedExecution::NotRunning), None);
+    }
+
+    #[test]
+    fn claimed_jobs_wake_for_recovery_or_the_next_overlap() {
+        let running = claimed(
+            job(JobSchedule::RecurringInterval { every_seconds: 60 }),
+            60,
+        );
+        assert_eq!(
+            wake(&running, 61, ClaimedExecution::NotRunning),
+            Some(at(70))
+        );
+        assert_eq!(wake(&running, 80, ClaimedExecution::Running), Some(at(120)));
+        assert_eq!(
+            wake(&running, 80, ClaimedExecution::NotRunning),
+            Some(at(70))
+        );
+
+        let one_shot = claimed(job(JobSchedule::OneShot { fire_at: at(60) }), 60);
+        assert_eq!(wake(&one_shot, 80, ClaimedExecution::Running), None);
     }
 }

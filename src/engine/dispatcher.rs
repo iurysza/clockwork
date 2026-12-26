@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::engine::lock::FileLock;
 use crate::engine::logger;
 use crate::engine::policy::{
-    ClaimRecovery, ClaimedExecution, DispatchEffect, plan_dispatch, recover_claim,
+    ClaimRecovery, ClaimedExecution, DispatchEffect, next_job_wake, plan_dispatch, recover_claim,
 };
 use crate::model::invocation::Invocation;
 use crate::model::job::JobStatus;
@@ -55,6 +55,35 @@ pub fn dispatch(now: DateTime<Utc>) -> Result<()> {
     archive_completed_jobs(now, config.archive_after_hours)?;
     logger::cleanup_old_logs(config.log_retention_days)?;
     Ok(())
+}
+
+/// Return the earliest instant at which a dispatch pass has work to do.
+/// A past instant means a job is still due; `None` means nothing is pending.
+/// Jobs that dispatch rejects are left out, so they cannot keep the daemon awake.
+#[allow(dead_code)] // The event-driven daemon is the only caller.
+pub fn next_wake(now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+    let grace = Duration::seconds(STALE_CLAIM_GRACE_SECONDS);
+    let inspector = crate::job::inspect::StateInspector::new();
+    let mut earliest: Option<DateTime<Utc>> = None;
+
+    for (job_id, job) in &load_state()?.jobs {
+        // Observing a claim briefly takes the job lock. Leave the lock alone
+        // while a newly launched executor may be acquiring it.
+        let claimed_execution = match &job.in_flight {
+            Some(claim) if now >= claim.claimed_at + grace => observe_claimed_execution(job_id)?,
+            _ => ClaimedExecution::NotRunning,
+        };
+        let Ok(Some(wake)) = next_job_wake(job, now, claimed_execution, grace) else {
+            continue;
+        };
+        // Claim recovery applies to every job; new runs need a valid source.
+        if job.in_flight.is_none() && inspector.verify_managed_runtime(job, now).is_err() {
+            continue;
+        }
+        earliest = Some(earliest.map_or(wake, |current| current.min(wake)));
+    }
+
+    Ok(earliest)
 }
 
 /// Transition completed one-shot jobs to archived after the configured timeout.

@@ -557,7 +557,10 @@ fn mutate(operation: &JobOperation, options: &MutationArgs, json: bool) -> Resul
         .if_revision
         .clone()
         .unwrap_or_else(|| planned.revision.combined());
-    let result = service.execute(operation, Some(&expected), Utc::now())?;
+    let result = service.execute(operation, Some(&expected), Utc::now());
+    // A failed mutation can still have changed state, so always notify.
+    crate::engine::wake::notify();
+    let result = result?;
     present_result(&result, json);
     Ok(())
 }

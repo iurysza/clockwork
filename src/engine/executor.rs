@@ -58,8 +58,13 @@ pub fn execute_invocation(invocation: &Invocation) -> Result<ExecutionDispositio
     };
     match decide_run(&job, invocation, availability, Utc::now()) {
         RunDecision::Start(attempt) => {
-            let _job_lock = job_lock.context("available job lock was not retained")?;
-            execute_attempt(&job, &attempt)
+            let job_lock = job_lock.context("available job lock was not retained")?;
+            let disposition = execute_attempt(&job, &attempt);
+            // Wake the daemon only after releasing the job lock. Otherwise its
+            // next run of this job could find the lock busy and be ignored.
+            drop(job_lock);
+            crate::engine::wake::notify();
+            disposition
         }
         RunDecision::Ignore(reason) => Ok(ExecutionDisposition::Ignored(reason)),
     }
