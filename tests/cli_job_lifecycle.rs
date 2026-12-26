@@ -457,7 +457,7 @@ fn the_daemon_retries_once_per_backoff_and_ends_expired_jobs() {
     dispatch(&env, "retry");
     let soon = Utc::now() + ChronoDuration::seconds(2);
     edit_job(&env, "retry", |job| {
-        job["deferred"]["retry_at"] = json!(soon)
+        job["deferred"]["retry_at"] = json!(soon);
     });
 
     let _daemon = Daemon::start(&env);
