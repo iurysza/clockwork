@@ -60,7 +60,6 @@ pub fn dispatch(now: DateTime<Utc>) -> Result<()> {
 /// Return the earliest instant at which a dispatch pass has work to do.
 /// A past instant means a job is still due; `None` means nothing is pending.
 /// Jobs that dispatch rejects are left out, so they cannot keep the daemon awake.
-#[allow(dead_code)] // The event-driven daemon is the only caller.
 pub fn next_wake(now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
     let grace = Duration::seconds(STALE_CLAIM_GRACE_SECONDS);
     let inspector = crate::job::inspect::StateInspector::new();
