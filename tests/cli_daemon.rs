@@ -277,3 +277,29 @@ fn installing_the_launchd_service_is_refused_while_another_daemon_runs() {
     assert!(installed.contains("<key>KeepAlive</key>"));
     assert!(installed.contains(&format!("{}/.local/bin", env.home().display())));
 }
+
+#[test]
+fn installing_the_launchd_service_is_refused_while_the_optional_service_is_stopped() {
+    let env = TestEnv::new();
+    let agents = env.home().join("Library/LaunchAgents");
+    let builtin = agents.join("com.clockwork.dispatcher.plist");
+    let optional = agents.join("custom.label.plist");
+    fs::create_dir_all(&agents).unwrap();
+    let template =
+        include_str!("../services/clockwork/templates/dev.iurysouza.clockwork.plist.tpl");
+    let render = |state: &str| template.replace("{{STATE_DIR}}", state);
+
+    fs::write(&optional, render(&env.home().to_string_lossy())).unwrap();
+    for args in [&["repair"][..], &["setup-backend", "launchd"][..]] {
+        let output = with_stub_launchd(&env, args);
+        assert!(output.contains("custom.label.plist"), "{output}");
+        assert!(!builtin.exists());
+    }
+    let calls = fs::read_to_string(env.home().join("launchctl.log")).unwrap();
+    assert!(calls.lines().all(|call| call == "list"), "{calls}");
+
+    // A service for a different Clockwork home is not a conflict.
+    fs::write(&optional, render("/some/other/state")).unwrap();
+    with_stub_launchd(&env, &["setup-backend", "launchd"]);
+    assert!(builtin.exists());
+}

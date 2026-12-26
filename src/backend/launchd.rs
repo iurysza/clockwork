@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -68,6 +69,24 @@ impl LaunchdBackend {
         Ok(())
     }
 
+    /// Find another scheduler for the same Clockwork home. An installed service
+    /// counts even while stopped, because launchd starts it at the next login.
+    fn rival(&self, service: Service) -> Result<Option<Rival>> {
+        let ours = match service {
+            Service::Loaded { pid } => pid,
+            Service::NotLoaded => None,
+        };
+        if let Some(pid) = recorded_daemon()?.filter(|pid| Some(*pid) != ours) {
+            return Ok(Some(Rival::Daemon(pid)));
+        }
+        let home = crate::store::paths::clockwork_home()?;
+        Ok(self
+            .plist_path
+            .parent()
+            .and_then(|agents| installed_service(agents, &self.plist_path, &home))
+            .map(Rival::Service))
+    }
+
     fn load_plist(&self) -> Result<()> {
         // Unload first if already loaded (best-effort)
         let _ = Command::new("launchctl")
@@ -93,11 +112,11 @@ impl LaunchdBackend {
 impl Backend for LaunchdBackend {
     fn ensure_dispatcher(&self) -> Result<()> {
         // Check before changing anything, so a refusal leaves the system as it was.
-        if let Some(pid) = competing_daemon(loaded_pid()?)? {
+        if let Some(rival) = self.rival(loaded_service()?)? {
             bail!(
-                "another clockwork daemon (pid {pid}) already runs these jobs, so the \
-                 built-in launchd service was not installed or changed.\n\
-                 Stop that daemon first, or keep it and set CLOCKWORK_BACKEND=none."
+                "could not install the built-in launchd service: {rival} already \
+                 schedules these jobs. Nothing was changed.\n\
+                 Keep one scheduler. To switch, stop and remove the other one first."
             );
         }
         self.write_plist()?;
@@ -117,7 +136,7 @@ impl Backend for LaunchdBackend {
 
     fn check_health(&self) -> Result<BackendHealth> {
         let plist = fs::read_to_string(&self.plist_path).ok();
-        let service = match loaded_pid() {
+        let service = match loaded_service() {
             Ok(service) => service,
             Err(error) => {
                 return Ok(BackendHealth {
@@ -130,7 +149,7 @@ impl Backend for LaunchdBackend {
             &self.plist_path,
             plist.as_deref(),
             service,
-            competing_daemon(service)?,
+            self.rival(service)?.as_ref(),
         ))
     }
 
@@ -146,7 +165,7 @@ enum Service {
     Loaded { pid: Option<u32> },
 }
 
-fn loaded_pid() -> Result<Service> {
+fn loaded_service() -> Result<Service> {
     let output = Command::new("launchctl")
         .args(["list", PLIST_LABEL])
         .output()
@@ -171,30 +190,60 @@ fn parse_pid(listing: &str) -> Option<u32> {
     })
 }
 
-/// A daemon that serves this Clockwork home but is not the built-in service.
-fn competing_daemon(service: Service) -> Result<Option<u32>> {
-    let ours = match service {
-        Service::Loaded { pid } => pid,
-        Service::NotLoaded => None,
-    };
-    Ok(recorded_daemon()?.filter(|pid| Some(*pid) != ours))
+/// Another scheduler that serves the same Clockwork home.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Rival {
+    Daemon(u32),
+    Service(PathBuf),
+}
+
+impl fmt::Display for Rival {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Daemon(pid) => write!(f, "another clockwork daemon (pid {pid})"),
+            Self::Service(path) => write!(f, "the Clockwork service at {}", path.display()),
+        }
+    }
+}
+
+/// Find a plist rendered from `services/clockwork` for this Clockwork home.
+/// Its label is configurable, so match the state directory it passes on.
+fn installed_service(agents: &Path, own_plist: &Path, home: &Path) -> Option<PathBuf> {
+    let home = home.to_string_lossy();
+    let values = [
+        format!("<string>{home}</string>"),
+        format!("<string>{}</string>", xml_escape(&home)),
+    ];
+    fs::read_dir(agents)
+        .ok()?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path != own_plist && path.extension().is_some_and(|e| e == "plist"))
+        .find(|path| {
+            fs::read_to_string(path).is_ok_and(|plist| {
+                plist.contains("<key>CLOCKWORK_STATE_DIR</key>")
+                    && values.iter().any(|value| plist.contains(value))
+            })
+        })
 }
 
 fn assess(
     plist_path: &Path,
     plist: Option<&str>,
     service: Service,
-    other_daemon: Option<u32>,
+    rival: Option<&Rival>,
 ) -> BackendHealth {
-    let (healthy, message) = match (service, other_daemon) {
-        (Service::NotLoaded, Some(pid)) => (
-            true,
-            format!("Another clockwork daemon (pid {pid}) runs these jobs"),
+    let (healthy, message) = match (service, rival) {
+        (Service::NotLoaded, Some(rival @ Rival::Daemon(_))) => {
+            (true, format!("These jobs are run by {rival}"))
+        }
+        (Service::NotLoaded, Some(rival @ Rival::Service(_))) => (
+            false,
+            format!("These jobs belong to {rival}, but it is not running. Start that service"),
         ),
-        (Service::Loaded { .. }, Some(pid)) => (
+        (Service::Loaded { .. }, Some(rival)) => (
             false,
             format!(
-                "Two schedulers share these jobs: {PLIST_LABEL} and a daemon (pid {pid}). \
+                "Two schedulers share these jobs: {PLIST_LABEL} and {rival}. \
                  Keep one. To remove the built-in service, run: launchctl unload -w '{}'",
                 plist_path.display()
             ),
@@ -233,7 +282,7 @@ fn assess(
         health
             .messages
             .insert(0, format!("Plist: {}", plist_path.display()));
-    } else if other_daemon.is_none() {
+    } else if rival.is_none() {
         health.healthy = false;
         health
             .messages
@@ -354,8 +403,8 @@ mod tests {
         })
     }
 
-    fn healthy(plist: Option<&str>, service: Service, other: Option<u32>) -> bool {
-        assess(Path::new("/p.plist"), plist, service, other).healthy
+    fn healthy(plist: Option<&str>, service: Service, rival: Option<&Rival>) -> bool {
+        assess(Path::new("/p.plist"), plist, service, rival).healthy
     }
 
     #[test]
@@ -408,8 +457,12 @@ mod tests {
         assert!(healthy(Some(&keep_alive), RUNNING, None));
         assert!(!healthy(Some(&keep_alive), IDLE, None));
         assert!(healthy(Some(timer), IDLE, None));
-        assert!(!healthy(Some(timer), IDLE, Some(9)));
-        assert!(healthy(None, Service::NotLoaded, Some(9)));
+        let daemon = Rival::Daemon(9);
+        let stopped = Rival::Service(PathBuf::from("/other.plist"));
+        assert!(!healthy(Some(timer), IDLE, Some(&daemon)));
+        assert!(!healthy(Some(&keep_alive), RUNNING, Some(&stopped)));
+        assert!(healthy(None, Service::NotLoaded, Some(&daemon)));
+        assert!(!healthy(None, Service::NotLoaded, Some(&stopped)));
         assert!(!healthy(None, Service::NotLoaded, None));
     }
 }
