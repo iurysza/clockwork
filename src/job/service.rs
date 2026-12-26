@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 
 use crate::engine::lock::FileLock;
 use crate::model::invocation::Invocation;
+use crate::model::job::LifecyclePolicy;
 use crate::model::run_record::Trigger;
 use crate::util::id::new_run_id;
 
@@ -26,6 +27,13 @@ pub struct JobResult {
     pub state: Option<ManagedJobState>,
     pub revision: StateRevision,
     pub external_effect: ExternalEffect,
+    /// Policy of the stored job after the operation; `None` once it is gone.
+    pub lifecycle: Option<LifecyclePolicy>,
+}
+
+fn stored_lifecycle(snapshot: &JobSnapshot) -> Option<LifecyclePolicy> {
+    let runtime = snapshot.runtime.as_ref()?;
+    Some(runtime.job.lifecycle.clone())
 }
 
 /// Read job state, call the planner, and apply changes under the mutation lock.
@@ -209,6 +217,7 @@ impl JobService {
                     state: planned.expected_state,
                     revision: snapshot.revision(),
                     external_effect: planned.external_effect,
+                    lifecycle: stored_lifecycle(&snapshot),
                 });
             }
 
@@ -226,13 +235,15 @@ impl JobService {
                     .verify_postcondition(&planned, now)
                     .map_err(|error| self.with_mutation_progress(&snapshot, &planned, error))?;
 
+                let snapshot = self.inspector.snapshot(&planned.job)?;
                 return Ok(JobResult {
                     operation: planned.operation,
                     job: planned.job.clone(),
                     changed: true,
                     state: verified,
-                    revision: self.inspector.snapshot(&planned.job)?.revision(),
+                    revision: snapshot.revision(),
                     external_effect: planned.external_effect,
+                    lifecycle: stored_lifecycle(&snapshot),
                 });
             }
 
@@ -266,13 +277,15 @@ impl JobService {
             .verify_postcondition(&planned, now)
             .map_err(|error| self.with_mutation_progress(&snapshot, &planned, error))?;
 
+        let snapshot = self.inspector.snapshot(&planned.job)?;
         Ok(JobResult {
             operation: planned.operation,
             job: planned.job.clone(),
             changed: true,
             state: verified,
-            revision: self.inspector.snapshot(&planned.job)?.revision(),
+            revision: snapshot.revision(),
             external_effect: planned.external_effect,
+            lifecycle: stored_lifecycle(&snapshot),
         })
     }
 

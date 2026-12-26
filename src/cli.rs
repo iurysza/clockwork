@@ -79,7 +79,7 @@ pub enum Commands {
 
     /// Run the scheduler daemon in the foreground
     Daemon {
-        /// Dispatch interval in seconds (default: 10)
+        /// Longest time between checks, in seconds (default: 60)
         #[arg(long)]
         interval: Option<u64>,
     },

@@ -414,3 +414,90 @@ fn list_filters_by_tag() {
         ["one"]
     );
 }
+
+struct Daemon(std::process::Child);
+
+impl Daemon {
+    fn start(env: &TestEnv) -> Self {
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_clockwork"))
+            .arg("daemon")
+            .env("CLOCKWORK_HOME", env.home())
+            .env("CLOCKWORK_JOBS_ROOT", env.jobs_dir())
+            .env("CLOCKWORK_BACKEND", "none")
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        Self(child)
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+#[test]
+fn the_daemon_retries_once_per_backoff_and_ends_expired_jobs() {
+    let env = TestEnv::new();
+    let seen = env.home().join("seen.txt");
+    let command = format!(
+        "echo \"$CLOCKWORK_SCHEDULED_FOR\" >> {}; exit 75",
+        seen.display()
+    );
+    create(
+        &env,
+        "retry",
+        "every 90m",
+        &command,
+        &["--lifecycle-exit-codes"],
+    );
+    make_due(&env, "retry", 10);
+    dispatch(&env, "retry");
+    let soon = Utc::now() + ChronoDuration::seconds(2);
+    edit_job(&env, "retry", |job| {
+        job["deferred"]["retry_at"] = json!(soon)
+    });
+
+    let _daemon = Daemon::start(&env);
+    // Created while the daemon sleeps, so it also depends on the wake signal.
+    create(
+        &env,
+        "expiring",
+        "every 90m",
+        "true",
+        &["--expires", "3s", "--delete-after-run"],
+    );
+    thread::sleep(Duration::from_secs(6));
+    assert!(is_gone(&env, "expiring"));
+    let runs = lines(&seen);
+    assert_eq!(runs.len(), 2, "one retry before the next backoff ends");
+    assert_eq!(runs[0], runs[1]);
+}
+
+#[test]
+fn create_responses_report_the_exit_code_setting() {
+    let env = TestEnv::new();
+    for (name, flags, expected) in [
+        ("on", &["--lifecycle-exit-codes"][..], true),
+        ("off", &["--lifecycle-exit-codes=false"][..], false),
+        ("omitted", &[][..], false),
+    ] {
+        for enable in [&["--enable"][..], &[][..]] {
+            let name = format!("{name}-{}", enable.len());
+            let base = [
+                &["job", "create", &name, "--schedule", "every 90m"][..],
+                &["--command", "true"],
+                flags,
+                enable,
+            ]
+            .concat();
+            let preview = run_json(&env, &[&base[..], &["--dry-run", "--json"]].concat());
+            let applied = apply(&env, &base);
+            for response in [preview, applied, status(&env, &name)] {
+                assert_eq!(response["lifecycle_exit_codes"], json!(expected), "{name}");
+            }
+        }
+    }
+}

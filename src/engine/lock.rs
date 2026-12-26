@@ -89,11 +89,16 @@ mod tests {
         );
 
         drop(held);
-        assert!(
-            FileLock::acquire_non_blocking_path(&path)
-                .unwrap()
-                .is_some()
-        );
+        // A child forked by a parallel test holds a copy of the lock until it
+        // execs, so the release can take a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while FileLock::acquire_non_blocking_path(&path)
+            .unwrap()
+            .is_none()
+        {
+            assert!(std::time::Instant::now() < deadline, "lock not released");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

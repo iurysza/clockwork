@@ -718,6 +718,7 @@ fn present_plan(plan: &PlannedChange, json: bool) {
             "changes": plan.changes,
             "schedule": plan.runtime.as_ref().map(|runtime| runtime.schedule_input.as_str()),
             "lifecycle": plan.runtime.as_ref().map(|runtime| &runtime.lifecycle),
+            "lifecycle_exit_codes": plan.runtime.as_ref().map(|runtime| runtime.lifecycle.lifecycle_exit_codes),
             "external_effect": plan.external_effect,
         });
         println!(
@@ -782,6 +783,8 @@ fn present_result(result: &JobResult, json: bool) {
             "revision": result.revision.combined(),
             "current_state": result.state.as_ref().map(crate::job::state::ManagedJobState::label),
             "state": result.state,
+            "lifecycle": result.lifecycle,
+            "lifecycle_exit_codes": result.lifecycle.as_ref().map(|policy| policy.lifecycle_exit_codes),
             "external_effect": result.external_effect,
         });
         println!(
