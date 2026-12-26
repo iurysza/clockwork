@@ -59,7 +59,7 @@ clockwork daemon
 
 It runs until stopped. You do not need Node.js or Python 3 for this mode.
 
-For the built-in OS timer, use one command for your platform:
+For the built-in OS service, use one command for your platform:
 
 ```sh
 # macOS
@@ -69,7 +69,7 @@ clockwork setup-backend launchd
 clockwork setup-backend systemd
 ```
 
-These commands install and enable a dispatcher immediately. Review enabled jobs first. Use only one scheduling setup: the optional service, the built-in timer, or the foreground daemon. Do not start competing dispatchers.
+These commands install and enable a dispatcher immediately. Review enabled jobs first. Use only one scheduling setup: the optional service, the built-in service, or the foreground daemon. On macOS, `setup-backend` and `repair` refuse to install the launchd service while another daemon uses the same Clockwork home.
 
 ## Build from source
 

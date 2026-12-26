@@ -10,7 +10,7 @@ All commands below start with `clockwork job`.
 
 | Command | Effect |
 | --- | --- |
-| `create <name> [definition flags]` | Save a new job, disabled. Requires a schedule and one action. |
+| `create <name> [definition flags]` | Save a new job, disabled unless you add `--enable`. Requires a schedule and one action. |
 | `update <name> [definition flags]` | Change a definition while preserving activation. Refuses if a run is in flight. |
 | `enable <name>` | Allow future runs. Requires a valid definition and a future next run. |
 | `disable <name>` | Prevent future runs. An action already running can finish. |
@@ -18,7 +18,7 @@ All commands below start with `clockwork job`.
 | `delete <name>` | Remove an idle job and its source directory. Leave agent profiles unchanged. |
 | `validate [<name>]` | Check one source definition, or all definitions. |
 | `status [<name>]` | Show one job's state, or all job states. |
-| `list` | List job names and states. |
+| `list` | List job names and states. `--tag` and `--exclude-tag` filter by tag and are repeatable. |
 | `history <name> [--limit <count>]` | Show recent run records. The default limit is 20. |
 | `logs <name> [--run <run-id>] [--lines <count>]` | Read the latest log, or a selected run's log. |
 
@@ -35,6 +35,11 @@ Deletion leaves history and log files on disk, but `history` and `logs` require 
 | `--schedule <expression>` | All actions | [Schedule expression](./scheduling.md#schedule-expressions). Required for creation. |
 | `--timeout <seconds>` | All actions | Maximum action duration. New jobs default to `default_timeout_seconds`, initially 300 seconds. |
 | `--tag <tag>` | All actions | Repeatable. On update, replaces the full tag list. |
+| `--expires <when>` | All actions | End the job after a duration such as `4h`, or at an RFC 3339 time. |
+| `--max-runs <count>` | All actions | End the job after this many finished runs. |
+| `--stale-after <duration>` | All actions | Skip a run that would start later than this after its due time. |
+| `--delete-after-run` | All actions | [Delete the job when it ends](./scheduling.md#when-jobs-end). |
+| `--lifecycle-exit-codes` | Command | [Give exit codes 42 and 75 a special meaning](./scheduling.md#exit-codes-that-control-the-job). |
 | `--command <command>` | Command | Program and arguments to execute. |
 | `--shell` | Command | Run through `/bin/sh -lc` instead of direct execution. |
 | `--workdir <directory>` | Command | Working directory. Use an absolute path. |
@@ -48,7 +53,7 @@ Deletion leaves history and log files on disk, but `history` and `logs` require 
 
 Creation requires exactly one of `--command`, `--prompt`, or `--webhook`. An update cannot change the action type. Delete and recreate the job to switch types.
 
-`--shell` can enable shell execution but cannot turn it off. The CLI has no flag to clear optional fields or empty a tag or header list.
+`--shell` can enable shell execution but cannot turn it off. To clear `--expires`, `--max-runs`, or `--stale-after`, set it to `none`. To turn off `--delete-after-run` or `--lifecycle-exit-codes`, use `=false`. The CLI has no flag to clear other optional fields or empty a tag or header list.
 
 Webhook fields are literal values, with no environment-variable expansion. Keep credentials out of job definitions. For authenticated requests, use a command that reads credentials from its environment at run time.
 
@@ -86,13 +91,14 @@ clockwork job status daily-brief --json
 
 If the source, runtime job, or profile changed, Clockwork returns `CW_REVISION_CONFLICT` without applying the operation. Review a fresh preview before retrying.
 
-For a relative one-time schedule such as `in 4h`, the preview returns an absolute timestamp in `schedule`. Use that timestamp when applying creation or an update. Repeating the relative expression would move the reviewed time, so non-interactive apply rejects it.
+For a relative one-time schedule such as `in 4h` or `at 14:30`, the preview returns an absolute timestamp in `schedule`. Use that timestamp when applying creation or an update. Repeating the relative expression would move the reviewed time, so non-interactive apply rejects it.
 
 ### JSON fields
 
 - A preview has `changed: false`, a `revision`, `changes`, an `expected_state`, and an `external_effect`.
 - A successful mutation reports `changed` and the resulting `state`. Delete returns a null state.
 - A single-job status stores the state name in `state.type`. A scheduled job's next run is in `state.next_run`.
+- Previews, create and update results, `list`, and `status` include `lifecycle_exit_codes`. `list` and `status` also include `delete_after_run`, `max_runs`, `expires_at`, `stale_after_seconds`, and `deferred`.
 - `list` and status without a name return a `jobs` array. History returns a `runs` array.
 - A job error returns `ok: false`, `changed`, and an `error` object with a stable `CW_*` code. The process exits non-zero.
 

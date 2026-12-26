@@ -31,7 +31,7 @@ Non-interactive mutations and JSON mutations require both `--yes` and `--if-revi
 
 For a relative one-time input such as `in 4h`, replace it with the preview's absolute `schedule` value when applying.
 
-`create` saves a disabled job. `enable` permits future scheduling and requires a future next run. `trigger` runs an enabled, idle job now and waits for it. `update` and `delete` reject in-flight work with `CW_RUN_IN_FLIGHT`.
+`create` saves a disabled job unless `--enable` is given. `enable` permits future scheduling and requires a future next run. `trigger` runs an enabled, idle job now and waits for it. `update` and `delete` reject in-flight work with `CW_RUN_IN_FLIGHT`.
 
 ## Status and results
 
@@ -45,7 +45,7 @@ A single-job status response has `state.type` and `activation`. Only the `schedu
 | `running` | Clockwork has claimed a run. The action may still be starting. |
 | `completed` | A one-time action finished. Its result may be success, failure, or timeout. |
 
-A trigger's `ok: true` reports a completed CLI operation, not a successful action. Check the matching history record's `status`. Expected results include `success`, `failed`, `timeout`, `internal_error`, and `skipped_overlap`.
+A trigger's `ok: true` reports a completed CLI operation, not a successful action. Check the matching history record's `status`. Expected results include `success`, `failed`, `timeout`, `internal_error`, `skipped_overlap`, `skipped_stale`, `deferred`, and `retired`.
 
 Disabling during a run leaves it `running` until it finishes. A recurring job then stays disabled. Updating a completed one-time job with a new future schedule creates a disabled runtime generation while retaining the name and history.
 
@@ -53,10 +53,12 @@ Disabling during a run leaves it `running` until it finishes. A recurring job th
 
 - `0 9 * * MON-FRI` runs Monday to Friday at 09:00 local time. Numeric weekdays use `1` for Sunday through `7` for Saturday.
 - `every 30m`, `every 6h`, and `every 3d` expand to cron. They follow calendar boundaries. `every 3d` restarts on day 1 of each month, not every 72 elapsed hours.
-- `every 10s` uses an elapsed-time interval.
+- `every 10s` and minutes above 59, such as `every 90m`, use an elapsed-time interval.
+- `every 15m for 4h` also sets an expiry time.
+- `at 14:30` and `tomorrow 09:00` run once in local time.
 - `in 4h`, bare `30m`, and future RFC-3339 timestamps define one-time work.
 
-The daemon checks every 10 seconds by default. After downtime, an idle recurring job runs the latest due occurrence rather than replaying every missed run. Due occurrences that overlap a running action are skipped.
+The daemon wakes when a job is due or changes. Use `--expires`, `--max-runs`, `--stale-after`, and `--delete-after-run` to limit a job. After downtime, an idle recurring job runs the latest due occurrence rather than replaying every missed run. Due occurrences that overlap a running action are skipped.
 
 ## Job files
 

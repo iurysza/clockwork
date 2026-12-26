@@ -44,7 +44,7 @@ The runner sets these values after loading the environment file:
 
 The environment file cannot override those fixed values. Use absolute paths for commands outside that `PATH`.
 
-The service daemon checks for due jobs every 10 seconds. Run only one scheduler setup. Do not also enable the built-in `com.clockwork.dispatcher` launchd timer.
+The service daemon sleeps until the next job is due and wakes when a job changes. Run only one scheduler setup. Do not also enable the built-in `com.clockwork.dispatcher` launchd service.
 
 ## Installed files
 
