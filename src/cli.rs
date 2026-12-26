@@ -101,13 +101,17 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum JobCommands {
-    /// Create a managed job in the disabled state
+    /// Create a managed job, disabled unless --enable is given
     Create {
         /// Managed job name
         name: String,
 
         #[command(flatten)]
         definition: DefinitionArgs,
+
+        /// Allow scheduled runs as part of the same change
+        #[arg(long)]
+        enable: bool,
 
         #[command(flatten)]
         mutation: MutationArgs,
@@ -174,7 +178,15 @@ pub enum JobCommands {
     },
 
     /// List managed jobs
-    List,
+    List {
+        /// Show only jobs with any of these tags (repeatable)
+        #[arg(long, action = clap::ArgAction::Append)]
+        tag: Vec<String>,
+
+        /// Hide jobs with any of these tags (repeatable)
+        #[arg(long, action = clap::ArgAction::Append)]
+        exclude_tag: Vec<String>,
+    },
 
     /// Show run history for a managed job
     History {
@@ -203,7 +215,8 @@ pub enum JobCommands {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct DefinitionArgs {
-    /// Schedule: cron, "in 4h", "every 10s", or a future RFC-3339 timestamp
+    /// Schedule: cron, "in 4h", "at 14:30", "tomorrow 09:00", "every 10s",
+    /// "every 15m for 4h", or a future RFC-3339 timestamp
     #[arg(long)]
     pub schedule: Option<String>,
 
@@ -254,6 +267,26 @@ pub struct DefinitionArgs {
     /// Tag (repeatable). When supplied to update, replaces all tags.
     #[arg(long, action = clap::ArgAction::Append)]
     pub tag: Vec<String>,
+
+    /// Delete the job when it ends, instead of only stopping it
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL")]
+    pub delete_after_run: Option<bool>,
+
+    /// End the job after this many runs, or "none"
+    #[arg(long, value_name = "N")]
+    pub max_runs: Option<String>,
+
+    /// End the job after a duration such as "4h", at an RFC-3339 time, or "none"
+    #[arg(long, value_name = "WHEN")]
+    pub expires: Option<String>,
+
+    /// Skip a run that would start later than this after its due time, or "none"
+    #[arg(long, value_name = "DURATION")]
+    pub stale_after: Option<String>,
+
+    /// Treat a command's exit code 42 as "end the job" and 75 as "retry later"
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL")]
+    pub lifecycle_exit_codes: Option<bool>,
 }
 
 impl DefinitionArgs {
@@ -271,6 +304,11 @@ impl DefinitionArgs {
             || self.body.is_some()
             || self.timeout.is_some()
             || !self.tag.is_empty()
+            || self.delete_after_run.is_some()
+            || self.max_runs.is_some()
+            || self.expires.is_some()
+            || self.stale_after.is_some()
+            || self.lifecycle_exit_codes.is_some()
     }
 }
 

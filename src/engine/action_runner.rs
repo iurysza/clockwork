@@ -3,6 +3,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
 
 use crate::model::action::{Action, HttpMethod};
 use crate::model::job::Job;
@@ -12,7 +13,15 @@ use super::policy::ActionExit;
 
 const MAX_WEBHOOK_RESPONSE_LOG_BYTES: u64 = 256 * 1024;
 
-pub fn execute(job: &Job, log_file: std::fs::File) -> Result<ActionExit> {
+/// Due time of the occurrence, exported to command actions as whole-second UTC
+/// RFC 3339. It is the same for every retry of one occurrence.
+const SCHEDULED_FOR_ENV: &str = "CLOCKWORK_SCHEDULED_FOR";
+
+pub fn execute(
+    job: &Job,
+    scheduled_for: DateTime<Utc>,
+    log_file: std::fs::File,
+) -> Result<ActionExit> {
     match &job.action {
         Action::Run {
             command,
@@ -22,6 +31,7 @@ pub fn execute(job: &Job, log_file: std::fs::File) -> Result<ActionExit> {
             command,
             *shell,
             workdir.as_deref(),
+            scheduled_for,
             job.timeout_seconds,
             log_file,
         ),
@@ -53,6 +63,7 @@ fn execute_run_action(
     command: &str,
     shell: bool,
     workdir: Option<&str>,
+    scheduled_for: DateTime<Utc>,
     timeout_seconds: u64,
     log_file: std::fs::File,
 ) -> Result<ActionExit> {
@@ -75,6 +86,10 @@ fn execute_run_action(
     if let Some(directory) = workdir {
         command.current_dir(directory);
     }
+    command.env(
+        SCHEDULED_FOR_ENV,
+        scheduled_for.to_rfc3339_opts(SecondsFormat::Secs, true),
+    );
 
     let stdout_file = log_file.try_clone()?;
     let stderr_file = log_file.try_clone()?;

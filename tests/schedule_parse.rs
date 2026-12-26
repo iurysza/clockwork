@@ -54,9 +54,9 @@ fn schedule_every_zero_rejected() {
 }
 
 #[test]
-fn schedule_every_minutes_max() {
-    valid_preview(&TestEnv::new(), "max-min", "every 59m");
-    invalid_preview(&TestEnv::new(), "every 60m");
+fn schedule_every_minutes_accepts_more_than_an_hour() {
+    valid_preview(&TestEnv::new(), "short", "every 59m");
+    valid_preview(&TestEnv::new(), "long", "every 90m");
 }
 
 #[test]

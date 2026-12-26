@@ -1,13 +1,15 @@
 use chrono::{DateTime, Utc};
 
+use crate::engine::policy::{defer, finish_lifecycle};
 use crate::model::action::Action;
-use crate::model::job::{Job, JobStatus};
+use crate::model::job::{Job, JobStatus, LifecyclePolicy};
 use crate::model::run_record::{LastRun, RunStatus, Trigger};
 use crate::model::schedule::JobSchedule;
 use crate::store::state;
 
 use super::error::JobError;
 use super::name::JobName;
+use super::source::{FsSourceStore, SourceStore as _};
 use super::state::content_revision;
 
 /// Validated definition used to build a runtime job.
@@ -19,6 +21,7 @@ pub struct RuntimeDefinition {
     pub action: Action,
     pub timeout_seconds: u64,
     pub tags: Vec<String>,
+    pub lifecycle: LifecyclePolicy,
     pub source_revision: String,
 }
 
@@ -174,6 +177,7 @@ impl RuntimeStore for FsRuntimeStore {
                 }
                 RuntimeMutation::Disable => {
                     job.status = JobStatus::Paused;
+                    job.deferred = None;
                 }
                 RuntimeMutation::ReplaceGeneration(defn) => {
                     if job.in_flight.is_some() {
@@ -188,6 +192,7 @@ impl RuntimeStore for FsRuntimeStore {
                     job.completed_at = None;
                     job.consecutive_failures = 0;
                     job.in_flight = None;
+                    job.deferred = None;
                     apply_definition(&mut job, &defn);
                     job.status = JobStatus::Paused;
                 }
@@ -274,7 +279,8 @@ impl FsRuntimeStore {
 
     /// Narrow scheduler API: record the completion of the run `run_id`.
     /// Absent jobs (removed by other means) are a no-op so a finishing
-    /// executor never recreates state. Callers must hold the state lock.
+    /// executor never recreates state. A job that ended is deleted here, in
+    /// the same locked step. Callers must hold the state lock.
     pub(crate) fn complete_run(
         job_id: &str,
         run_id: &str,
@@ -282,6 +288,9 @@ impl FsRuntimeStore {
         advance_schedule: bool,
         last_run: LastRun,
     ) -> Result<(), JobError> {
+        let status = last_run.status;
+        let finished_at = last_run.finished_at;
+        let mut deleted = None;
         state::update_state(|state| {
             let Some(job) = state.jobs.get_mut(job_id) else {
                 return Ok(());
@@ -295,12 +304,31 @@ impl FsRuntimeStore {
                     last_run,
                 },
             )?;
+            if finish_lifecycle(job, status, finished_at) {
+                deleted = state.jobs.remove(job_id);
+            }
             Ok(())
         })
         .map_err(|e| JobError::RuntimeFailure {
             message: format!("{e:#}"),
         })?;
+        if let Some(job) = deleted {
+            remove_retired_source(&job);
+        }
         Ok(())
+    }
+}
+
+/// Remove the source of a job already deleted from runtime state. Callers must
+/// hold the state lock. A source edited since then is kept as a draft, so this
+/// never fails the run that ended the job.
+pub(crate) fn remove_retired_source(job: &Job) {
+    let (Ok(name), Some(revision)) = (JobName::parse(&job.id), job.source_revision.as_deref())
+    else {
+        return;
+    };
+    if let Err(error) = FsSourceStore.remove_atomic(&name, revision) {
+        eprintln!("could not remove the source of ended job {name}: {error}");
     }
 }
 
@@ -375,8 +403,14 @@ fn apply_runtime_mutation(job: &mut Job, mutation: RuntimeMutation) -> Result<()
                 }
                 None => {}
             }
-            job.run_count = job.run_count.saturating_add(1);
+            let deferred = last_run.status == RunStatus::Deferred;
+            if !deferred {
+                job.run_count = job.run_count.saturating_add(1);
+            }
             if advance_schedule {
+                // Any finished scheduled run settles an earlier deferral.
+                job.deferred = (deferred && job.status == JobStatus::Active)
+                    .then(|| defer(scheduled_for, last_run.finished_at));
                 job.last_scheduled_at = Some(
                     job.last_scheduled_at
                         .map_or(scheduled_for, |current| current.max(scheduled_for)),
@@ -387,10 +421,11 @@ fn apply_runtime_mutation(job: &mut Job, mutation: RuntimeMutation) -> Result<()
             job.last_run = Some(last_run);
             if status.should_trigger_fallback() {
                 job.consecutive_failures = job.consecutive_failures.saturating_add(1);
-            } else if status == RunStatus::Success {
+            } else if matches!(status, RunStatus::Success | RunStatus::Retired) {
                 job.consecutive_failures = 0;
             }
-            if job.is_one_shot() && !status.is_internal_error() {
+            if job.is_one_shot() && !status.is_internal_error() && !deferred {
+                job.deferred = None;
                 job.status = JobStatus::Completed;
                 job.completed_at = Some(job.updated_at);
             }
@@ -430,6 +465,8 @@ fn build_runtime_job(defn: &RuntimeDefinition) -> Job {
         managed_by: Some("managed-job".to_string()),
         source_revision: Some(defn.source_revision.clone()),
         generation: 0,
+        lifecycle: defn.lifecycle.clone(),
+        deferred: None,
     }
 }
 
@@ -441,10 +478,12 @@ fn apply_definition(job: &mut Job, defn: &RuntimeDefinition) {
     job.action = defn.action.clone();
     job.timeout_seconds = defn.timeout_seconds;
     job.tags.clone_from(&defn.tags);
+    job.lifecycle.clone_from(&defn.lifecycle);
     job.source_revision = Some(defn.source_revision.clone());
     if schedule_changed {
         // Avoid a catch-up burst for the new schedule.
         job.last_scheduled_at = None;
+        job.deferred = None;
     }
 }
 
@@ -486,6 +525,8 @@ mod tests {
             managed_by: Some("managed-job".to_string()),
             source_revision: Some("rev_src".to_string()),
             generation: 0,
+            lifecycle: LifecyclePolicy::default(),
+            deferred: None,
         }
     }
 

@@ -57,6 +57,44 @@ fn scheduled_trigger() -> Trigger {
     Trigger::Scheduled
 }
 
+/// When a job stops by itself and which late runs it drops.
+/// The default keeps a job until the user disables or deletes it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecyclePolicy {
+    /// Delete the job, instead of only stopping it, when it ends: after a
+    /// one-time run, at `max_runs` or `expires_at`, or on exit code 42.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete_after_run: bool,
+    /// End the job after this many runs. Deferred runs do not count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs: Option<u64>,
+    /// End the job at this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Skip an occurrence that would start later than this after its due time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_after_seconds: Option<u64>,
+    /// Give a command's exit codes 42 (end the job) and 75 (retry this
+    /// occurrence later) their reserved meaning instead of recording a failure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lifecycle_exit_codes: bool,
+}
+
+impl LifecyclePolicy {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// An occurrence whose action asked to be retried later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredRun {
+    /// Original due time. It never changes between retries.
+    pub scheduled_for: DateTime<Utc>,
+    pub retry_at: DateTime<Utc>,
+}
+
 /// A scheduled job definition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
@@ -104,6 +142,11 @@ pub struct Job {
     /// a new schedule, so history stays stable under the public job name.
     #[serde(default)]
     pub generation: u32,
+    #[serde(default, skip_serializing_if = "LifecyclePolicy::is_default")]
+    pub lifecycle: LifecyclePolicy,
+    /// Set while an occurrence waits for a retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<DeferredRun>,
 }
 
 impl Job {

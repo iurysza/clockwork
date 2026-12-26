@@ -179,7 +179,7 @@ fn recovered_log_path(job_id: &str, run_id: &str) -> Result<String> {
 fn process_job(job_id: &str, now: DateTime<Utc>) -> Result<()> {
     enum Pending {
         Launch(SpawnRequest),
-        Skipped(DateTime<Utc>),
+        Skipped(DateTime<Utc>, RunStatus),
     }
 
     let pending = {
@@ -198,27 +198,38 @@ fn process_job(job_id: &str, now: DateTime<Utc>) -> Result<()> {
         let plan = plan_dispatch(&job, now, claimed_execution, new_run_id())?;
 
         // Run claims go through the runtime store's narrow claim API; only
-        // the overlap-skip bookkeeping (which sets no claim) is persisted
+        // skip and end-of-life bookkeeping (which sets no claim) is persisted
         // as a wholesale state write here.
         let launches: Vec<Invocation> = plan
             .effects
             .iter()
             .filter_map(|effect| match effect {
                 DispatchEffect::Launch(invocation) => Some(invocation.clone()),
-                DispatchEffect::RecordSkippedOverlap { .. } => None,
+                DispatchEffect::RecordSkippedOverlap { .. }
+                | DispatchEffect::RecordSkippedStale { .. } => None,
             })
             .collect();
         if plan.changed && launches.is_empty() {
             let mut job_state = job_state;
-            job_state.jobs.insert(job_id.to_string(), plan.job);
+            if plan.delete {
+                job_state.jobs.remove(job_id);
+            } else {
+                job_state.jobs.insert(job_id.to_string(), plan.job);
+            }
             state::save_state(&job_state)?;
+            if plan.delete {
+                crate::job::runtime::remove_retired_source(&job);
+            }
         }
 
         let mut pending = Vec::new();
         for effect in plan.effects {
             match effect {
                 DispatchEffect::RecordSkippedOverlap { scheduled_for } => {
-                    pending.push(Pending::Skipped(scheduled_for));
+                    pending.push(Pending::Skipped(scheduled_for, RunStatus::SkippedOverlap));
+                }
+                DispatchEffect::RecordSkippedStale { scheduled_for } => {
+                    pending.push(Pending::Skipped(scheduled_for, RunStatus::SkippedStale));
                 }
                 DispatchEffect::Launch(invocation) => {
                     let run_id = invocation.run_id.clone();
@@ -240,8 +251,8 @@ fn process_job(job_id: &str, now: DateTime<Utc>) -> Result<()> {
 
     for effect in pending {
         match effect {
-            Pending::Skipped(scheduled_for) => {
-                history::append_record(&skipped_overlap_record(job_id, scheduled_for, now))?;
+            Pending::Skipped(scheduled_for, status) => {
+                history::append_record(&skipped_record(job_id, scheduled_for, status, now))?;
             }
             Pending::Launch(request) => {
                 if let Err(error) = spawn_exec(&request) {
@@ -299,9 +310,10 @@ fn clear_claim_with_internal_error(
     Ok(Some(record))
 }
 
-fn skipped_overlap_record(
+fn skipped_record(
     job_id: &str,
     scheduled_for: DateTime<Utc>,
+    status: RunStatus,
     now: DateTime<Utc>,
 ) -> RunRecord {
     RunRecord {
@@ -311,7 +323,7 @@ fn skipped_overlap_record(
         scheduled_for,
         started_at: now,
         finished_at: now,
-        status: RunStatus::SkippedOverlap,
+        status,
         exit_code: None,
         log_path: String::new(),
         failed_run_id: None,

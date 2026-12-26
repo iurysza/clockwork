@@ -1,9 +1,19 @@
 use chrono::{DateTime, Duration, Utc};
 
+use crate::model::action::Action;
 use crate::model::invocation::{Invocation, RunAttempt};
-use crate::model::job::{Job, JobStatus, ScheduledClaim};
+use crate::model::job::{DeferredRun, Job, JobStatus, ScheduledClaim};
 use crate::model::run_record::{LastRun, RunRecord, RunStatus};
 use crate::schedule::occurrence::{OccurrenceError, due_after, latest_due, next_after};
+
+/// Exit code of a command that ends its job. Requires `lifecycle_exit_codes`.
+const EXIT_RETIRE: i32 = 42;
+/// Exit code of a command that asks for a retry. Requires `lifecycle_exit_codes`.
+const EXIT_DEFER: i32 = 75;
+/// Wait between retries of a deferred occurrence.
+const DEFER_RETRY_SECONDS: i64 = 20;
+/// Retry limit for an occurrence of a job without `stale_after_seconds`.
+const DEFER_LIMIT_SECONDS: u64 = 24 * 60 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionAvailability {
@@ -60,13 +70,90 @@ pub enum ClaimedExecution {
 pub enum DispatchEffect {
     Launch(Invocation),
     RecordSkippedOverlap { scheduled_for: DateTime<Utc> },
+    RecordSkippedStale { scheduled_for: DateTime<Utc> },
 }
 
 #[derive(Debug, Clone)]
 pub struct DispatchPlan {
     pub job: Job,
     pub changed: bool,
+    /// The job ended and its policy asks for deletion.
+    pub delete: bool,
     pub effects: Vec<DispatchEffect>,
+}
+
+/// Whether the job reached its expiry time or run limit.
+fn has_ended(job: &Job, now: DateTime<Utc>) -> bool {
+    job.lifecycle.expires_at.is_some_and(|at| at <= now) || runs_exhausted(job)
+}
+
+pub fn runs_exhausted(job: &Job) -> bool {
+    job.lifecycle
+        .max_runs
+        .is_some_and(|max| job.run_count >= max)
+}
+
+/// Stop future runs of a job that ended. Returns true if it must be deleted.
+fn retire(job: &mut Job, now: DateTime<Utc>) -> bool {
+    if job.status == JobStatus::Active {
+        job.status = JobStatus::Paused;
+    }
+    job.deferred = None;
+    job.updated_at = now;
+    job.lifecycle.delete_after_run
+}
+
+/// Apply the lifecycle policy to a job whose run was just recorded.
+/// Returns true if the job must be deleted.
+pub fn finish_lifecycle(job: &mut Job, status: RunStatus, now: DateTime<Utc>) -> bool {
+    let ended = match status {
+        RunStatus::Deferred => false,
+        RunStatus::Retired => true,
+        _ => runs_exhausted(job) || (job.is_one_shot() && job.lifecycle.delete_after_run),
+    };
+    ended && retire(job, now)
+}
+
+/// Keep an occurrence for a later retry. Its due time stays the original one.
+pub fn defer(scheduled_for: DateTime<Utc>, now: DateTime<Utc>) -> DeferredRun {
+    DeferredRun {
+        scheduled_for,
+        retry_at: now + Duration::seconds(DEFER_RETRY_SECONDS),
+    }
+}
+
+fn is_older_than(scheduled_for: DateTime<Utc>, now: DateTime<Utc>, limit: Option<u64>) -> bool {
+    let age = u64::try_from((now - scheduled_for).num_seconds()).unwrap_or(0);
+    limit.is_some_and(|limit| age > limit)
+}
+
+fn unchanged(job: &Job) -> DispatchPlan {
+    DispatchPlan {
+        job: job.clone(),
+        changed: false,
+        delete: false,
+        effects: Vec::new(),
+    }
+}
+
+/// Record a stale occurrence without launching it. A one-time job ends here.
+fn skip_stale(job: &Job, scheduled_for: DateTime<Utc>, now: DateTime<Utc>) -> DispatchPlan {
+    let mut planned = job.clone();
+    planned.last_scheduled_at = Some(scheduled_for);
+    planned.deferred = None;
+    planned.updated_at = now;
+    let mut delete = false;
+    if job.is_one_shot() {
+        planned.status = JobStatus::Completed;
+        planned.completed_at = Some(now);
+        delete = retire(&mut planned, now);
+    }
+    DispatchPlan {
+        job: planned,
+        changed: true,
+        delete,
+        effects: vec![DispatchEffect::RecordSkippedStale { scheduled_for }],
+    }
 }
 
 pub fn plan_dispatch(
@@ -80,20 +167,14 @@ pub fn plan_dispatch(
     let mut effects = Vec::new();
 
     if job.status != JobStatus::Active {
-        return Ok(DispatchPlan {
-            job: planned,
-            changed,
-            effects,
-        });
+        return Ok(unchanged(job));
     }
 
     if let Some(claim) = &job.in_flight {
-        if claimed_execution == ClaimedExecution::NotRunning {
-            return Ok(DispatchPlan {
-                job: planned,
-                changed,
-                effects,
-            });
+        // A running attempt may still ask for a retry. Leave later occurrences
+        // due so that the newest one runs next instead of being skipped.
+        if claimed_execution == ClaimedExecution::NotRunning || job.lifecycle.lifecycle_exit_codes {
+            return Ok(unchanged(job));
         }
 
         let anchor = job
@@ -114,26 +195,43 @@ pub fn plan_dispatch(
         return Ok(DispatchPlan {
             job: planned,
             changed,
+            delete: false,
             effects,
         });
     }
 
-    if job.is_one_shot() && job.last_scheduled_at.is_some() {
+    if has_ended(job, now) {
+        let delete = retire(&mut planned, now);
         return Ok(DispatchPlan {
             job: planned,
-            changed,
+            changed: true,
+            delete,
             effects,
         });
     }
 
-    let anchor = job.last_scheduled_at.unwrap_or(job.created_at);
-    let Some(scheduled_for) = latest_due(&job.schedule, anchor, now)? else {
-        return Ok(DispatchPlan {
-            job: planned,
-            changed,
-            effects,
-        });
+    let due = if job.is_one_shot() && job.last_scheduled_at.is_some() {
+        None
+    } else {
+        let anchor = job.last_scheduled_at.unwrap_or(job.created_at);
+        latest_due(&job.schedule, anchor, now)?
     };
+    // A newer occurrence always replaces an older one that is still deferred.
+    let stale_after = job.lifecycle.stale_after_seconds;
+    let (scheduled_for, stale_after) = match (due, &job.deferred) {
+        (Some(due), _) => (due, stale_after),
+        (None, Some(deferred)) if deferred.retry_at <= now => (
+            deferred.scheduled_for,
+            stale_after.or(Some(DEFER_LIMIT_SECONDS)),
+        ),
+        (None, _) => {
+            return Ok(unchanged(job));
+        }
+    };
+
+    if is_older_than(scheduled_for, now, stale_after) {
+        return Ok(skip_stale(job, scheduled_for, now));
+    }
 
     if planned.skip_remaining > 0 {
         planned.skip_remaining -= 1;
@@ -159,6 +257,7 @@ pub fn plan_dispatch(
     Ok(DispatchPlan {
         job: planned,
         changed,
+        delete: false,
         effects,
     })
 }
@@ -178,7 +277,7 @@ pub fn next_job_wake(
         if now >= recover_at && claimed_execution == ClaimedExecution::NotRunning {
             return Ok(Some(recover_at));
         }
-        let overlap = if active {
+        let overlap = if active && !job.lifecycle.lifecycle_exit_codes {
             let anchor = job
                 .last_scheduled_at
                 .unwrap_or(job.created_at)
@@ -192,13 +291,25 @@ pub fn next_job_wake(
         return Ok(overlap.into_iter().chain(recovery).min());
     }
 
-    if !active || (job.is_one_shot() && job.last_scheduled_at.is_some()) {
+    if !active {
         return Ok(None);
     }
-    next_after(
-        &job.schedule,
-        job.last_scheduled_at.unwrap_or(job.created_at),
-    )
+    if has_ended(job, now) {
+        return Ok(Some(now));
+    }
+    let occurrence = if job.is_one_shot() && job.last_scheduled_at.is_some() {
+        None
+    } else {
+        next_after(
+            &job.schedule,
+            job.last_scheduled_at.unwrap_or(job.created_at),
+        )?
+    };
+    let retry = job.deferred.as_ref().map(|deferred| deferred.retry_at);
+    Ok([occurrence, retry, job.lifecycle.expires_at]
+        .into_iter()
+        .flatten()
+        .min())
 }
 
 #[derive(Debug, Clone)]
@@ -257,6 +368,8 @@ pub enum RunOutcome {
     Success { exit_code: i32 },
     Failed { exit_code: Option<i32> },
     Timeout,
+    Deferred,
+    Retired,
     InternalError { safe_message: String },
 }
 
@@ -266,6 +379,8 @@ impl RunOutcome {
             Self::Success { .. } => RunStatus::Success,
             Self::Failed { .. } => RunStatus::Failed,
             Self::Timeout => RunStatus::Timeout,
+            Self::Deferred => RunStatus::Deferred,
+            Self::Retired => RunStatus::Retired,
             Self::InternalError { .. } => RunStatus::InternalError,
         }
     }
@@ -274,6 +389,8 @@ impl RunOutcome {
         match self {
             Self::Success { exit_code } => Some(*exit_code),
             Self::Failed { exit_code } => *exit_code,
+            Self::Deferred => Some(EXIT_DEFER),
+            Self::Retired => Some(EXIT_RETIRE),
             Self::Timeout | Self::InternalError { .. } => None,
         }
     }
@@ -281,12 +398,31 @@ impl RunOutcome {
     pub fn error_message(&self) -> Option<String> {
         match self {
             Self::InternalError { safe_message } => Some(safe_message.clone()),
-            Self::Success { .. } | Self::Failed { .. } | Self::Timeout => None,
+            Self::Success { .. }
+            | Self::Failed { .. }
+            | Self::Timeout
+            | Self::Deferred
+            | Self::Retired => None,
         }
     }
 }
 
-pub fn classify_outcome(result: Result<ActionExit, String>) -> RunOutcome {
+/// Classify a finished action of `job`. Exit codes 42 and 75 are ordinary
+/// failures unless a command job opted in to their reserved meaning.
+pub fn classify_job_outcome(job: &Job, result: Result<ActionExit, String>) -> RunOutcome {
+    let reserved = job.lifecycle.lifecycle_exit_codes && matches!(job.action, Action::Run { .. });
+    match result {
+        Ok(ActionExit::Exited {
+            code: Some(EXIT_RETIRE),
+        }) if reserved => RunOutcome::Retired,
+        Ok(ActionExit::Exited {
+            code: Some(EXIT_DEFER),
+        }) if reserved => RunOutcome::Deferred,
+        other => classify_outcome(other),
+    }
+}
+
+fn classify_outcome(result: Result<ActionExit, String>) -> RunOutcome {
     match result {
         Ok(ActionExit::Exited { code: Some(0) }) => RunOutcome::Success { exit_code: 0 },
         Ok(ActionExit::Exited { code }) => RunOutcome::Failed { exit_code: code },
@@ -393,7 +529,7 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
-    use crate::model::action::Action;
+    use crate::model::job::LifecyclePolicy;
     use crate::model::schedule::JobSchedule;
 
     fn at(seconds: i64) -> DateTime<Utc> {
@@ -428,6 +564,8 @@ mod tests {
             managed_by: None,
             source_revision: None,
             generation: 0,
+            lifecycle: LifecyclePolicy::default(),
+            deferred: None,
         }
     }
 

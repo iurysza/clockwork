@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+use crate::model::job::{DeferredRun, LifecyclePolicy};
 use crate::model::run_record::LastRun;
 
 use super::name::JobName;
@@ -33,7 +34,7 @@ pub enum ManagedJobState {
         source_revision: String,
         runtime_generation: u32,
     },
-    /// Always carries a future `next_run`; never exposed with a past one.
+    /// `next_run` is in the past only while a one-time run waits for dispatch.
     Scheduled {
         source_revision: String,
         runtime_generation: u32,
@@ -138,6 +139,8 @@ pub struct JobView {
     pub schedule_input: String,
     pub action_kind: super::definition::ActionKind,
     pub tags: Vec<String>,
+    pub lifecycle: LifecyclePolicy,
+    pub deferred: Option<DeferredRun>,
     pub activation: Activation,
 }
 

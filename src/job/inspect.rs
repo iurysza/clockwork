@@ -10,7 +10,7 @@ use crate::model::schedule::JobSchedule;
 use crate::schedule::occurrence::{latest_due, next_after};
 use crate::store::config::load_config;
 
-use super::definition::{ActionKind, JobDefinition};
+use super::definition::JobDefinition;
 use super::error::{JobError, NotFound};
 use super::name::JobName;
 use super::profile::{ProfileStore, profile_contract};
@@ -149,6 +149,7 @@ impl JobSnapshot {
                 .timeout
                 .is_some_and(|timeout| job.timeout_seconds != timeout)
             || job.tags != source.definition.tags
+            || job.lifecycle != source.definition.lifecycle
             || job.skip_remaining != 0
             || job.on_failure.is_some()
             || job.on_failure_shell
@@ -177,6 +178,26 @@ impl JobSnapshot {
                 Some(self.name.clone()),
                 format!("agent profile state is invalid: {error}"),
             )
+        })
+    }
+
+    pub fn view(&self, now: DateTime<Utc>) -> Result<JobView, JobError> {
+        let state = self.derive_state(now)?;
+        let source = self
+            .source
+            .as_ref()
+            .ok_or_else(|| JobError::JobNotFound(NotFound(self.name.clone())))?;
+        let definition = &source.definition;
+        Ok(JobView {
+            name: self.name.clone(),
+            activation: self.activation().unwrap_or(Activation::Disabled),
+            revision: self.revision(),
+            schedule_input: definition.schedule.clone(),
+            action_kind: definition.action.kind(),
+            tags: definition.tags.clone(),
+            lifecycle: definition.lifecycle.clone(),
+            deferred: self.runtime.as_ref().and_then(|r| r.job.deferred.clone()),
+            state,
         })
     }
 
@@ -253,18 +274,23 @@ impl JobSnapshot {
             JobStatus::Archived => unreachable!("archived handled above"),
             JobStatus::Active => match &job.schedule {
                 JobSchedule::OneShot { fire_at } => {
-                    // A one-shot whose fire time passed without a claim
-                    // or completion is contradictory stored data.
-                    if fire_at <= &now {
+                    // A due run may still wait for dispatch or for a retry. One
+                    // that was already dispatched without completing is
+                    // contradictory stored data.
+                    if fire_at <= &now && job.last_scheduled_at.is_some() && job.deferred.is_none()
+                    {
                         return Err(JobError::integrity(
                             Some(self.name.clone()),
-                            "one-shot fire time is in the past but the run was neither claimed nor completed",
+                            "one-shot fire time is in the past but the run did not complete",
                         ));
                     }
                     base(ManagedJobState::Scheduled {
                         source_revision: revision,
                         runtime_generation: generation,
-                        next_run: *fire_at,
+                        next_run: job
+                            .deferred
+                            .as_ref()
+                            .map_or(*fire_at, |deferred| deferred.retry_at),
                     })
                 }
                 JobSchedule::RecurringCron { .. } | JobSchedule::RecurringInterval { .. } => {
@@ -397,21 +423,6 @@ impl StateInspector {
     }
 
     pub fn view(&self, name: &JobName, now: DateTime<Utc>) -> Result<JobView, JobError> {
-        let snapshot = self.snapshot(name)?;
-        let state = snapshot.derive_state(now)?;
-        let (schedule_input, action_kind, tags) = snapshot
-            .definition()
-            .map_or((String::new(), ActionKind::Command, Vec::new()), |d| {
-                (d.schedule.clone(), d.action.kind(), d.tags.clone())
-            });
-        Ok(JobView {
-            name: name.clone(),
-            activation: snapshot.activation().unwrap_or(Activation::Disabled),
-            revision: snapshot.revision(),
-            schedule_input,
-            action_kind,
-            tags,
-            state,
-        })
+        self.snapshot(name)?.view(now)
     }
 }

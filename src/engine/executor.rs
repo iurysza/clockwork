@@ -10,7 +10,7 @@ use crate::engine::lock::FileLock;
 use crate::engine::logger;
 use crate::engine::policy::{
     ActionExit, ExecutionAvailability, ExecutionDisposition, RunDecision, RunTimes,
-    classify_outcome, complete_run, decide_run,
+    classify_job_outcome, complete_run, decide_run,
 };
 use crate::model::invocation::{Invocation, InvocationSource, RunAttempt};
 use crate::model::run_record::{LastRun, RunRecord, RunStatus, Trigger};
@@ -76,15 +76,15 @@ fn execute_attempt(
 ) -> Result<ExecutionDisposition> {
     let (log_file, log_path) = logger::create_log_file(&attempt.job_id, &attempt.run_id)?;
     let started_at = Utc::now();
-    let action_result = action_runner::execute(admitted_job, log_file);
+    let action_result = action_runner::execute(admitted_job, attempt.recorded_for(), log_file);
     let finished_at = Utc::now();
 
     let outcome = match action_result {
-        Ok(exit) => classify_outcome(Ok(exit)),
+        Ok(exit) => classify_job_outcome(admitted_job, Ok(exit)),
         Err(error) => {
             let safe_message = format!("{error:#}");
             append_internal_error(&log_path, &safe_message);
-            classify_outcome(Err(safe_message))
+            classify_job_outcome(admitted_job, Err(safe_message))
         }
     };
 
@@ -344,8 +344,11 @@ pub fn exec_fallback(
     // Build stripped environment
     let job_name = job
         .as_ref()
-        .and_then(|j| j.name.clone())
-        .unwrap_or_default();
+        // A deleted job is a managed one, and its ID is its name.
+        .map_or_else(
+            || job_id.to_string(),
+            |j| j.name.clone().unwrap_or_default(),
+        );
 
     let env_vars = [
         ("PATH", std::env::var("PATH").unwrap_or_default()),

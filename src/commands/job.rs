@@ -1,7 +1,7 @@
 use std::io::{self, IsTerminal, Write as _};
 use std::process::ExitCode;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use crate::cli::{DefinitionArgs, JobCommands, MutationArgs};
 use crate::commands::action_input::{parse_header_lines, parse_method};
@@ -12,14 +12,17 @@ use crate::job::error::JobError;
 use crate::job::name::JobName;
 use crate::job::plan::{CreateJob, JobOperation, PlannedChange};
 use crate::job::service::{JobResult, JobService};
+use crate::model::job::LifecyclePolicy;
+use crate::schedule::parser::{parse_duration, split_ttl};
 
 pub fn execute(command: &JobCommands, json: bool) -> ExitCode {
     let result = match command {
         JobCommands::Create {
             name,
             definition,
+            enable,
             mutation,
-        } => create(name, definition, mutation, json).map(|()| ExitCode::SUCCESS),
+        } => create(name, definition, *enable, mutation, json).map(|()| ExitCode::SUCCESS),
         JobCommands::Status { name } => status(name.as_deref(), json).map(|()| ExitCode::SUCCESS),
         JobCommands::Update {
             name,
@@ -39,7 +42,9 @@ pub fn execute(command: &JobCommands, json: bool) -> ExitCode {
             simple_mutation(name, mutation, json, JobOperation::Trigger).map(|()| ExitCode::SUCCESS)
         }
         JobCommands::Validate { name } => validate(name.as_deref(), json),
-        JobCommands::List => list(json).map(|()| ExitCode::SUCCESS),
+        JobCommands::List { tag, exclude_tag } => {
+            list(tag, exclude_tag, json).map(|()| ExitCode::SUCCESS)
+        }
         JobCommands::History { name, limit } => {
             history(name, *limit, json).map(|()| ExitCode::SUCCESS)
         }
@@ -60,13 +65,14 @@ pub fn execute(command: &JobCommands, json: bool) -> ExitCode {
 fn create(
     name: &str,
     input: &DefinitionArgs,
+    enable: bool,
     mutation: &MutationArgs,
     json: bool,
 ) -> Result<(), JobError> {
     reject_relative_noninteractive_apply(input.schedule.as_deref(), mutation)?;
     let name = JobName::parse(name).map_err(JobError::invalid_input)?;
     let definition = new_definition(name, input)?;
-    let operation = JobOperation::Create(CreateJob { definition });
+    let operation = JobOperation::Create(CreateJob { definition, enable });
     mutate(&operation, mutation, json)
 }
 
@@ -130,8 +136,12 @@ fn status(name: Option<&str>, json: bool) -> Result<(), JobError> {
     Ok(())
 }
 
-fn list(json: bool) -> Result<(), JobError> {
-    let views = JobService::new().list(Utc::now())?;
+fn list(tags: &[String], exclude_tags: &[String], json: bool) -> Result<(), JobError> {
+    let mut views = JobService::new().list(Utc::now())?;
+    views.retain(|view| {
+        let has_any = |wanted: &[String]| wanted.iter().any(|tag| view.tags.contains(tag));
+        (tags.is_empty() || has_any(tags)) && !has_any(exclude_tags)
+    });
     if json {
         let jobs: Vec<_> = views.iter().map(view_json).collect();
         println!("{}", serde_json::json!({ "ok": true, "jobs": jobs }));
@@ -232,6 +242,12 @@ fn view_json(view: &crate::job::state::JobView) -> serde_json::Value {
         "schedule": view.schedule_input,
         "action": view.action_kind,
         "tags": view.tags,
+        "delete_after_run": view.lifecycle.delete_after_run,
+        "max_runs": view.lifecycle.max_runs,
+        "expires_at": view.lifecycle.expires_at,
+        "stale_after_seconds": view.lifecycle.stale_after_seconds,
+        "lifecycle_exit_codes": view.lifecycle.lifecycle_exit_codes,
+        "deferred": view.deferred,
     })
 }
 
@@ -384,8 +400,13 @@ fn apply_patch(
     patch: &DefinitionArgs,
 ) -> Result<JobDefinition, JobError> {
     if let Some(schedule) = &patch.schedule {
-        definition.schedule = normalize_schedule(schedule)?;
+        let resolved = resolve_schedule(schedule)?;
+        definition.schedule = resolved.schedule;
+        if resolved.expires_at.is_some() {
+            definition.lifecycle.expires_at = resolved.expires_at;
+        }
     }
+    apply_lifecycle(&mut definition.lifecycle, patch)?;
     if let Some(timeout) = patch.timeout {
         definition.timeout = Some(timeout);
     }
@@ -421,7 +442,12 @@ fn new_definition(name: JobName, input: &DefinitionArgs) -> Result<JobDefinition
         .schedule
         .as_deref()
         .ok_or_else(|| JobError::invalid_input("create requires --schedule <expression>"))
-        .and_then(normalize_schedule)?;
+        .and_then(resolve_schedule)?;
+    let mut lifecycle = LifecyclePolicy {
+        expires_at: schedule.expires_at,
+        ..LifecyclePolicy::default()
+    };
+    apply_lifecycle(&mut lifecycle, input)?;
     let action_count = usize::from(input.command.is_some())
         + usize::from(input.prompt.is_some())
         + usize::from(input.webhook.is_some());
@@ -459,10 +485,11 @@ fn new_definition(name: JobName, input: &DefinitionArgs) -> Result<JobDefinition
 
     Ok(JobDefinition {
         name,
-        schedule,
+        schedule: schedule.schedule,
         action,
         timeout: input.timeout,
         tags: input.tag.clone(),
+        lifecycle,
     })
 }
 
@@ -492,13 +519,72 @@ fn reject_relative_noninteractive_apply(
     Ok(())
 }
 
-fn normalize_schedule(input: &str) -> Result<String, JobError> {
-    let parsed = crate::schedule::parser::parse_schedule(input, Utc::now())
-        .map_err(|error| JobError::invalid_input(error.to_string()))?;
-    match parsed {
-        crate::model::schedule::ParsedSchedule::OneShot { fire_at, .. } => Ok(fire_at.to_rfc3339()),
+struct ResolvedSchedule {
+    schedule: String,
+    /// Set by the `every <duration> for <duration>` form.
+    expires_at: Option<DateTime<Utc>>,
+}
+
+/// Replace times relative to now with absolute ones before they are stored.
+fn resolve_schedule(input: &str) -> Result<ResolvedSchedule, JobError> {
+    let now = Utc::now();
+    let invalid = |error: anyhow::Error| JobError::invalid_input(error.to_string());
+    let (base, ttl) = split_ttl(input).map_err(invalid)?;
+    let schedule = match crate::schedule::parser::parse_schedule(base, now).map_err(invalid)? {
+        crate::model::schedule::ParsedSchedule::OneShot { fire_at, .. } => fire_at.to_rfc3339(),
         crate::model::schedule::ParsedSchedule::RecurringCron { .. }
-        | crate::model::schedule::ParsedSchedule::RecurringInterval { .. } => Ok(input.to_string()),
+        | crate::model::schedule::ParsedSchedule::RecurringInterval { .. } => base.to_string(),
+    };
+    Ok(ResolvedSchedule {
+        schedule,
+        expires_at: ttl.map(|ttl| now + ttl),
+    })
+}
+
+/// Apply only the lifecycle flags that were given.
+fn apply_lifecycle(policy: &mut LifecyclePolicy, input: &DefinitionArgs) -> Result<(), JobError> {
+    let duration = |text: &str| {
+        parse_duration(text).map_err(|error| JobError::invalid_input(error.to_string()))
+    };
+    if let Some(value) = input.delete_after_run {
+        policy.delete_after_run = value;
+    }
+    if let Some(value) = input.lifecycle_exit_codes {
+        policy.lifecycle_exit_codes = value;
+    }
+    if let Some(value) = &input.max_runs {
+        policy.max_runs = unless_none(value, |text| {
+            text.parse::<u64>().map_err(|_| {
+                JobError::invalid_input(format!(
+                    "--max-runs needs a number or 'none', got '{text}'"
+                ))
+            })
+        })?;
+    }
+    if let Some(value) = &input.expires {
+        policy.expires_at = unless_none(value, |text| {
+            DateTime::parse_from_rfc3339(text).map_or_else(
+                |_| Ok(Utc::now() + duration(text)?),
+                |time| Ok(time.with_timezone(&Utc)),
+            )
+        })?;
+    }
+    if let Some(value) = &input.stale_after {
+        policy.stale_after_seconds = unless_none(value, |text| {
+            Ok(duration(text)?.num_seconds().unsigned_abs())
+        })?;
+    }
+    Ok(())
+}
+
+/// `none` clears a setting on update.
+fn unless_none<T>(
+    value: &str,
+    parse: impl FnOnce(&str) -> Result<T, JobError>,
+) -> Result<Option<T>, JobError> {
+    match value.trim() {
+        "none" => Ok(None),
+        text => parse(text).map(Some),
     }
 }
 
@@ -631,6 +717,7 @@ fn present_plan(plan: &PlannedChange, json: bool) {
             "expected_state": plan.expected_state,
             "changes": plan.changes,
             "schedule": plan.runtime.as_ref().map(|runtime| runtime.schedule_input.as_str()),
+            "lifecycle": plan.runtime.as_ref().map(|runtime| &runtime.lifecycle),
             "external_effect": plan.external_effect,
         });
         println!(
@@ -659,6 +746,9 @@ fn present_plan(plan: &PlannedChange, json: bool) {
     }
     if let Some(runtime) = &plan.runtime {
         println!("Schedule: {}", runtime.schedule_input);
+        if let Some(expires_at) = runtime.lifecycle.expires_at {
+            println!("Expires: {}", expires_at.to_rfc3339());
+        }
     }
     if let Some(next_run) = plan.next_run {
         println!("Next run: {}", next_run.to_rfc3339());

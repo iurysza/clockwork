@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::action_input::{build_webhook_action_with_policy, validate_tags};
 use crate::model::action::{Action, HttpMethod};
+use crate::model::job::LifecyclePolicy;
+use crate::model::schedule::JobSchedule;
 
 use super::error::JobError;
 use super::name::JobName;
@@ -20,6 +22,8 @@ pub struct JobDefinition {
     pub timeout: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "LifecyclePolicy::is_default")]
+    pub lifecycle: LifecyclePolicy,
 }
 
 /// Exactly one action variant after parsing. The source uses a plain mapping:
@@ -185,13 +189,43 @@ impl JobDefinition {
         // dispatcher accepts.
         let parsed = crate::schedule::parser::parse_schedule(&self.schedule, now)
             .map_err(|e| JobError::invalid_input(e.to_string()))?;
-        let _ = parsed;
+        self.validate_lifecycle(&parsed.to_job_schedule(), now)?;
 
         // Builds the runtime action, which enforces webhook URL policy and
         // input limits shared with every other action path.
         self.action
             .to_runtime_action(allow_insecure_http)
             .map(|_| ())
+    }
+
+    fn validate_lifecycle(
+        &self,
+        schedule: &JobSchedule,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), JobError> {
+        if self.lifecycle.max_runs == Some(0) {
+            return Err(JobError::invalid_input("max runs must be at least 1"));
+        }
+        if self.lifecycle.lifecycle_exit_codes && self.action.kind() != ActionKind::Command {
+            return Err(JobError::invalid_input(
+                "lifecycle exit codes apply only to command actions",
+            ));
+        }
+        let Some(expires_at) = self.lifecycle.expires_at else {
+            return Ok(());
+        };
+        if expires_at <= now {
+            return Err(JobError::invalid_input(format!(
+                "expiry time '{}' is in the past; provide a future time",
+                expires_at.to_rfc3339()
+            )));
+        }
+        if matches!(schedule, JobSchedule::OneShot { fire_at } if *fire_at >= expires_at) {
+            return Err(JobError::invalid_input(
+                "the job expires before its one-time schedule",
+            ));
+        }
+        Ok(())
     }
 }
 

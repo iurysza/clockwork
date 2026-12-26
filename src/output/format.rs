@@ -354,7 +354,7 @@ mod tests {
 
     use super::*;
     use crate::model::action::Action;
-    use crate::model::job::{Job, JobStatus, ScheduledClaim};
+    use crate::model::job::{Job, JobStatus, LifecyclePolicy, ScheduledClaim};
 
     fn recurring_job(
         schedule: JobSchedule,
@@ -390,6 +390,8 @@ mod tests {
             managed_by: None,
             source_revision: None,
             generation: 0,
+            lifecycle: LifecyclePolicy::default(),
+            deferred: None,
         }
     }
 

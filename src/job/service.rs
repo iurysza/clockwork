@@ -69,35 +69,10 @@ impl JobService {
         self.inspector
             .list()?
             .into_iter()
-            .map(|(name, snapshot)| Self::view_from_snapshot(&name, &snapshot, now))
+            // A job that ended while the list was read is gone, not missing.
+            .filter(|(_, snapshot)| snapshot.source.is_some() || snapshot.runtime.is_some())
+            .map(|(_, snapshot)| snapshot.view(now))
             .collect()
-    }
-
-    fn view_from_snapshot(
-        name: &JobName,
-        snapshot: &JobSnapshot,
-        now: DateTime<Utc>,
-    ) -> Result<JobView, JobError> {
-        let state = snapshot.derive_state(now)?;
-        let (schedule_input, action_kind, tags) = snapshot.definition().map_or(
-            (
-                String::new(),
-                super::definition::ActionKind::Command,
-                Vec::new(),
-            ),
-            |d| (d.schedule.clone(), d.action.kind(), d.tags.clone()),
-        );
-        Ok(JobView {
-            name: name.clone(),
-            activation: snapshot
-                .activation()
-                .unwrap_or(super::state::Activation::Disabled),
-            revision: snapshot.revision(),
-            schedule_input,
-            action_kind,
-            tags,
-            state,
-        })
     }
 
     /// Validate sources with the same parser used by mutation commands.
@@ -464,6 +439,7 @@ impl JobService {
             action: payload.action,
             timeout_seconds: payload.timeout_seconds,
             tags: payload.tags,
+            lifecycle: payload.lifecycle,
             source_revision: payload.source_revision,
         })
     }
@@ -563,6 +539,14 @@ impl JobService {
             });
         };
 
+        // The triggered run may have ended its job.
+        if snapshot.source.is_none() && snapshot.runtime.is_none() {
+            return Ok(None);
+        }
+        let ended_by_policy = snapshot
+            .definition()
+            .is_some_and(|definition| !definition.lifecycle.is_default());
+
         let actual = snapshot.derive_state(now)?;
         let matches_generation = match &actual {
             ManagedJobState::Scheduled {
@@ -579,9 +563,15 @@ impl JobService {
                 runtime_generation: actual_generation,
                 ..
             } => actual_revision == source_revision && actual_generation == runtime_generation,
-            ManagedJobState::Draft { .. }
-            | ManagedJobState::Disabled { .. }
-            | ManagedJobState::Running { .. } => false,
+            ManagedJobState::Disabled {
+                source_revision: actual_revision,
+                runtime_generation: actual_generation,
+            } => {
+                ended_by_policy
+                    && actual_revision == source_revision
+                    && actual_generation == runtime_generation
+            }
+            ManagedJobState::Draft { .. } | ManagedJobState::Running { .. } => false,
         };
 
         if !matches_generation {

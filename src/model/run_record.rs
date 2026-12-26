@@ -9,6 +9,12 @@ pub enum RunStatus {
     Failed,
     Timeout,
     SkippedOverlap,
+    /// The occurrence was too late to start.
+    SkippedStale,
+    /// The action asked to be retried later (exit code 75).
+    Deferred,
+    /// The action ended its job (exit code 42).
+    Retired,
     InternalError,
 }
 
@@ -27,6 +33,9 @@ impl RunStatus {
             Self::Failed => "failed",
             Self::Timeout => "timeout",
             Self::SkippedOverlap => "skipped_overlap",
+            Self::SkippedStale => "skipped_stale",
+            Self::Deferred => "deferred",
+            Self::Retired => "retired",
             Self::InternalError => "internal_error",
         }
     }

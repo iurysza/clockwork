@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Days, Duration, Local, NaiveTime, TimeZone, Utc};
 
 use crate::model::schedule::ParsedSchedule;
 
@@ -7,9 +7,10 @@ use crate::model::schedule::ParsedSchedule;
 ///
 /// Accepted formats (in order of attempt):
 /// 1. Relative one-shot: `in <N><s|m|h|d>` or bare `<N><s|m|h|d>`
-/// 2. Relative recurring: `every <N><s|m|h|d>` -> cron or interval
-/// 3. Cron: exactly 5 space-separated fields
-/// 4. ISO-8601 / RFC-3339 absolute datetime
+/// 2. Local wall-clock one-shot: `at <HH:MM>` or `tomorrow <HH:MM>`
+/// 3. Relative recurring: `every <N><s|m|h|d>` -> cron or interval
+/// 4. Cron: exactly 5 space-separated fields
+/// 5. ISO-8601 / RFC-3339 absolute datetime
 pub fn parse_schedule(input: &str, now: DateTime<Utc>) -> Result<ParsedSchedule> {
     let input = input.trim();
 
@@ -23,6 +24,14 @@ pub fn parse_schedule(input: &str, now: DateTime<Utc>) -> Result<ParsedSchedule>
     // Try relative one-shot: `in <N><unit>`
     if let Some(rest) = input.strip_prefix("in ") {
         return parse_relative_oneshot(rest.trim(), now);
+    }
+
+    // Try local wall-clock one-shots
+    if let Some(rest) = input.strip_prefix("at ") {
+        return parse_wall_clock(rest.trim(), false, &now.with_timezone(&Local));
+    }
+    if let Some(rest) = input.strip_prefix("tomorrow ") {
+        return parse_wall_clock(rest.trim(), true, &now.with_timezone(&Local));
     }
 
     // Try relative recurring: `every <N><unit>`
@@ -59,6 +68,63 @@ pub fn parse_schedule(input: &str, now: DateTime<Utc>) -> Result<ParsedSchedule>
         "Error: Could not parse schedule '{input}'.\n\
          Accepted examples: 'in 4h', '30s', 'every 10s', '0 9 * * MON-FRI', '2027-03-01T14:00:00Z'"
     );
+}
+
+/// Split `every <duration> for <duration>` into its schedule and lifetime.
+/// Other inputs are returned unchanged.
+pub fn split_ttl(input: &str) -> Result<(&str, Option<Duration>)> {
+    let input = input.trim();
+    match input.split_once(" for ") {
+        Some((schedule, ttl)) if schedule.starts_with("every ") => {
+            Ok((schedule.trim(), Some(parse_duration(ttl.trim())?)))
+        }
+        _ => Ok((input, None)),
+    }
+}
+
+/// Parse a duration such as `30m`. Zero is rejected.
+pub fn parse_duration(input: &str) -> Result<Duration> {
+    let (n, unit) = parse_duration_spec(input)?;
+    if n == 0 {
+        bail!("Error: Duration '{input}' must be greater than zero.");
+    }
+    Ok(match unit {
+        's' => Duration::seconds(i64::from(n)),
+        'm' => Duration::minutes(i64::from(n)),
+        'h' => Duration::hours(i64::from(n)),
+        _ => Duration::days(i64::from(n)),
+    })
+}
+
+/// Resolve `HH:MM` to its next occurrence, or to tomorrow's, in the zone of `now`.
+fn parse_wall_clock<Tz: TimeZone>(
+    input: &str,
+    tomorrow: bool,
+    now: &DateTime<Tz>,
+) -> Result<ParsedSchedule> {
+    let time = NaiveTime::parse_from_str(input, "%H:%M").map_err(|_| {
+        anyhow::anyhow!(
+            "Error: Could not parse schedule time '{input}'.\n\
+             Use a 24-hour time. Accepted examples: 'at 14:30', 'tomorrow 09:00'"
+        )
+    })?;
+    let first_day = u64::from(tomorrow);
+    // Look one day further for a time that already passed or that a
+    // daylight-saving change removes from the first day.
+    let fire_at = (first_day..=first_day + 2)
+        .filter_map(|days| now.date_naive().checked_add_days(Days::new(days)))
+        .filter_map(|day| {
+            now.timezone()
+                .from_local_datetime(&day.and_time(time))
+                .earliest()
+        })
+        .find(|candidate| candidate > now)
+        .ok_or_else(|| anyhow::anyhow!("Error: No future occurrence of '{input}'."))?
+        .with_timezone(&Utc);
+    Ok(ParsedSchedule::OneShot {
+        fire_at,
+        human: format!("once at {fire_at}"),
+    })
 }
 
 /// Check if the string looks like a bare duration: digits followed by s/m/h/d
@@ -119,10 +185,11 @@ fn parse_relative_recurring(s: &str) -> Result<ParsedSchedule> {
     let (expr, human) = match unit {
         'm' => {
             if n > 59 {
-                bail!(
-                    "Error: Could not parse schedule 'every {s}'.\n\
-                     Minute interval must be 1-59."
-                );
+                // A cron minute field stops at 59.
+                return Ok(ParsedSchedule::RecurringInterval {
+                    every_seconds: u64::from(n) * 60,
+                    human: format!("every {n} minute(s)"),
+                });
             }
             (format!("*/{n} * * * *"), format!("every {n} minute(s)"))
         }
@@ -355,8 +422,44 @@ mod tests {
     }
 
     #[test]
-    fn reject_every_too_large_minutes() {
-        assert!(parse_schedule("every 60m", now()).is_err());
+    fn parse_every_long_minutes_as_an_interval() {
+        assert!(matches!(
+            parse_schedule("every 90m", now()).unwrap(),
+            ParsedSchedule::RecurringInterval {
+                every_seconds: 5400,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn wall_clock_times_use_the_next_local_occurrence() {
+        let zone = chrono::FixedOffset::east_opt(3600).unwrap();
+        let now = zone.with_ymd_and_hms(2026, 12, 26, 15, 0, 0).unwrap();
+        let resolve = |input, tomorrow| {
+            *parse_wall_clock(input, tomorrow, &now)
+                .unwrap()
+                .fire_at()
+                .unwrap()
+        };
+        let utc = |day, hour, minute| {
+            Utc.with_ymd_and_hms(2026, 12, day, hour, minute, 0)
+                .unwrap()
+        };
+        assert_eq!(resolve("15:30", false), utc(26, 14, 30));
+        assert_eq!(resolve("15:00", false), utc(27, 14, 0));
+        assert_eq!(resolve("16:00", true), utc(27, 15, 0));
+        assert!(parse_wall_clock("25:00", false, &now).is_err());
+    }
+
+    #[test]
+    fn ttl_is_split_from_recurring_schedules_only() {
+        assert_eq!(
+            split_ttl("every 15m for 4h").unwrap(),
+            ("every 15m", Some(Duration::hours(4)))
+        );
+        assert_eq!(split_ttl("every 15m").unwrap(), ("every 15m", None));
+        assert!(split_ttl("every 15m for 0h").is_err());
     }
 
     #[test]

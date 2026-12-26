@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+use crate::model::job::LifecyclePolicy;
 use crate::model::schedule::JobSchedule;
 use crate::schedule::occurrence::next_after;
 use crate::schedule::parser::parse_schedule;
@@ -38,6 +39,8 @@ impl JobOperation {
 #[derive(Debug, Clone)]
 pub struct CreateJob {
     pub definition: JobDefinition,
+    /// Allow scheduled runs as part of the same change.
+    pub enable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +108,7 @@ pub struct PlannedRuntimeDefinition {
     pub action: crate::model::action::Action,
     pub timeout_seconds: u64,
     pub tags: Vec<String>,
+    pub lifecycle: LifecyclePolicy,
     pub source_revision: String,
 }
 
@@ -179,7 +183,7 @@ impl JobPlanner {
                 // interrupted runtime install, otherwise it is a no-op.
                 let current = snapshot.derive_plannable_state(now)?;
                 let mut changes = Vec::new();
-                let expected = if snapshot.runtime.is_some() {
+                let mut expected = if snapshot.runtime.is_some() {
                     current.clone()
                 } else {
                     changes.push(Change::CreateRuntimeDisabled);
@@ -188,16 +192,22 @@ impl JobPlanner {
                         runtime_generation: 0,
                     }
                 };
+                let mut external_effect = ExternalEffect::None;
+                if create.enable && matches!(expected, ManagedJobState::Disabled { .. }) {
+                    (expected, external_effect) =
+                        Self::enabled(definition, &runtime, snapshot, now)?;
+                    changes.push(Change::EnableScheduling);
+                }
                 return Ok(PlannedChange {
                     revision: snapshot.revision(),
                     operation: "create",
                     job: name.clone(),
                     current_state: current.clone(),
+                    next_run: expected.next_run(),
                     expected_state: Some(expected),
                     changes,
-                    external_effect: ExternalEffect::None,
+                    external_effect,
                     definition: None,
-                    next_run: None,
                     runtime: Some(runtime),
                 });
             }
@@ -211,25 +221,69 @@ impl JobPlanner {
         }
 
         let source_revision = runtime.source_revision.clone();
-        let changes = vec![Change::WriteSource, Change::CreateRuntimeDisabled];
+        let mut changes = vec![Change::WriteSource, Change::CreateRuntimeDisabled];
+        let (expected, external_effect) = if create.enable {
+            changes.push(Change::EnableScheduling);
+            Self::enabled(definition, &runtime, snapshot, now)?
+        } else {
+            let disabled = ManagedJobState::Disabled {
+                source_revision: source_revision.clone(),
+                runtime_generation: 0,
+            };
+            (disabled, ExternalEffect::None)
+        };
 
         Ok(PlannedChange {
             revision: snapshot.revision(),
             operation: "create",
             job: name.clone(),
-            current_state: ManagedJobState::Draft {
-                source_revision: source_revision.clone(),
-            },
-            expected_state: Some(ManagedJobState::Disabled {
-                source_revision,
-                runtime_generation: 0,
-            }),
+            current_state: ManagedJobState::Draft { source_revision },
+            next_run: expected.next_run(),
+            expected_state: Some(expected),
             changes,
-            external_effect: ExternalEffect::None,
+            external_effect,
             definition: Some(definition.clone()),
-            next_run: None,
             runtime: Some(runtime),
         })
+    }
+
+    /// The first run after enabling at `now`, or why none can start.
+    fn first_run(
+        runtime: &PlannedRuntimeDefinition,
+        snapshot: &JobSnapshot,
+        now: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>, JobError> {
+        let run_count = snapshot.runtime.as_ref().map_or(0, |r| r.job.run_count);
+        if let Some(max) = runtime.lifecycle.max_runs.filter(|max| run_count >= *max) {
+            return Err(JobError::invalid_input(format!(
+                "the job already ran {run_count} time(s) and its limit is {max}; raise --max-runs"
+            )));
+        }
+        next_after(&runtime.schedule, now)
+            .map_err(|error| {
+                JobError::invalid_input(format!("the schedule has no future run: {error}"))
+            })?
+            .ok_or_else(|| JobError::invalid_input("the schedule has no future run"))
+    }
+
+    fn enabled(
+        definition: &JobDefinition,
+        runtime: &PlannedRuntimeDefinition,
+        snapshot: &JobSnapshot,
+        now: DateTime<Utc>,
+    ) -> Result<(ManagedJobState, ExternalEffect), JobError> {
+        let next_run = Self::first_run(runtime, snapshot, now)?;
+        Ok((
+            ManagedJobState::Scheduled {
+                source_revision: runtime.source_revision.clone(),
+                runtime_generation: snapshot.runtime.as_ref().map_or(0, |r| r.job.generation),
+                next_run,
+            },
+            ExternalEffect::FutureSchedule {
+                next_run,
+                action: definition.action.kind(),
+            },
+        ))
     }
 
     /// Resume an interrupted update: the source already holds the new
@@ -291,15 +345,7 @@ impl JobPlanner {
             && existing.definition.schedule != update.definition.schedule;
 
         if matches!(current, ManagedJobState::Scheduled { .. }) {
-            let next_run = next_after(&runtime.schedule, now)
-                .map_err(|e| {
-                    JobError::invalid_input(format!(
-                        "updated schedule has no future occurrence: {e}"
-                    ))
-                })?
-                .ok_or_else(|| {
-                    JobError::invalid_input("updated schedule has no future occurrence")
-                })?;
+            let next_run = Self::first_run(runtime, snapshot, now)?;
             return Ok((
                 vec![
                     Change::DisableScheduling,
@@ -504,29 +550,15 @@ impl JobPlanner {
         if let Some(scheduled) = Self::plan_scheduled_enable(name, source, &current, snapshot) {
             return Ok(scheduled);
         }
-        let next_run = next_after(&runtime.schedule, now)
-            .map_err(|e| {
-                JobError::illegal_transition(
-                    name.clone(),
-                    current.label(),
-                    "enable",
-                    format!("the schedule does not resolve to a future next run: {e}"),
-                    Some(format!(
-                        "clockwork job update {name} --schedule <future-time>"
-                    )),
-                )
-            })?
-            .ok_or_else(|| {
-                JobError::illegal_transition(
-                    name.clone(),
-                    current.label(),
-                    "enable",
-                    "the schedule does not resolve to a future next run",
-                    Some(format!(
-                        "clockwork job update {name} --schedule <future-time>"
-                    )),
-                )
-            })?;
+        let next_run = Self::first_run(&runtime, snapshot, now).map_err(|error| {
+            JobError::illegal_transition(
+                name.clone(),
+                current.label(),
+                "enable",
+                error.to_string(),
+                Some(format!("clockwork job update {name} --help")),
+            )
+        })?;
         let source_revision = runtime.source_revision.clone();
         let action = definition.action.kind();
 
@@ -752,6 +784,7 @@ impl JobPlanner {
                 .timeout
                 .unwrap_or(snapshot.default_timeout_seconds),
             tags: definition.tags.clone(),
+            lifecycle: definition.lifecycle.clone(),
             source_revision,
         })
     }
