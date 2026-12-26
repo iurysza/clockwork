@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.0](https://github.com/iurysza/clockwork/compare/v0.3.1...v0.4.0) (2026-12-26)
+
+
+### Features
+
+* add job lifecycle policy and local-time schedules ([02bb606](https://github.com/iurysza/clockwork/commit/02bb6061357b2c4dab3f45deb07f7f8ccdd3240e))
+* add scheduler wake seam ([bbbbcd2](https://github.com/iurysza/clockwork/commit/bbbbcd2ddf8444b0b7d21f3fe037aa4e30675a71))
+* make the scheduler daemon event-driven ([4eda89e](https://github.com/iurysza/clockwork/commit/4eda89e09e4759025b21d40aff9fe3f535add6be))
+* report lifecycle settings in job mutation responses ([a8a2c70](https://github.com/iurysza/clockwork/commit/a8a2c7041ecbfd7c91b41ad1338493a4daccbebf))
+
+
+### Bug Fixes
+
+* refuse a second launchd scheduler while the first is stopped ([1077f76](https://github.com/iurysza/clockwork/commit/1077f76418ac97491579d244bafe5b8b024c2316))
+
 ## [0.3.1](https://github.com/iurysza/clockwork/compare/v0.3.0...v0.3.1) (2026-09-29)
 
 

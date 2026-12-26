@@ -1,6 +1,6 @@
 [package]
 name = "clockwork"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.87.0"
 description = "Schedule agent runs and local commands"
